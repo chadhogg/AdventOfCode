@@ -9,6 +9,10 @@
 // 2) To solve a subregion with only one robot, I can do a straightforward search.
 // 3) To solve a subregion with multiple robots is trickier because the optimal solution may require interleaving.
 // 4) Good news: on both the sample any my input, the multiple robot case never happens!
+// Thought process for part 2:
+// 1) I should be able to do the same thing, its just now on a tuple of positions, one for each robot in the region.
+// 2) BFS this way is using way too much memory.
+// 3) The furthest any individual robot still needs to move is an admissible heuristic, and hopefully close to the true cost.
 
 #include <iostream>
 #include <string>
@@ -211,6 +215,142 @@ bfsSingleRobotRegion (const Region& region) {
   assert (false && "Could not find a solution");
 }
 
+using CostMap = std::vector<std::vector<int>>;
+
+/// \brief Finds the costs to get from each reachable position in a region to its shelter.
+/// \param[in] region The region to search in.
+/// \return A 2-d array of costs.
+CostMap
+buildCostMapForSingleRobotRegion (const Region& region) {
+  const int UNREACHABLE = 10000;
+  CostMap costs;
+  for (size_t rowIndex = 0; rowIndex < region.size (); ++rowIndex) {
+    costs.push_back (std::vector<int> (region.front ().size (), UNREACHABLE));
+  }
+  Position start = INVALID_POS;
+  Position shelter = INVALID_POS;
+  for (int rowIndex = 1; rowIndex < (int)region.size (); ++rowIndex) {
+    for (int colIndex = 1; colIndex < (int)region.front ().size (); ++colIndex) {
+      if (region.at (rowIndex).at (colIndex) == TILE_ROBOT) {
+        assert (start == INVALID_POS);
+        start = {rowIndex, colIndex};
+      }
+      if (region.at (rowIndex).at (colIndex) == TILE_SHELTER) {
+        assert (shelter == INVALID_POS);
+        shelter = {rowIndex, colIndex};
+      }
+    }
+  }
+  std::queue<Position> frontier;
+  frontier.push ({shelter});
+  costs[shelter.row][shelter.col] = 0;
+  while (!frontier.empty ()) {
+    Position current = frontier.front ();
+    frontier.pop ();
+    for (Direction direction : DIRECTIONS) {
+      Position next = {current.row + direction.rowOffset, current.col + direction.colOffset};
+      if (region.at (next.row).at (next.col) != TILE_CRYSTAL) {
+        if (costs[next.row][next.col] == UNREACHABLE) {
+          costs[next.row][next.col] = costs[current.row][current.col] + 1;
+          frontier.push (next);
+        }
+        else {
+          assert (costs[next.row][next.col] <= costs[current.row][current.col] + 1);
+        }
+      }
+    }
+  }
+  return costs;
+}
+
+/// \brief Finds the maximum cost for any robot in a region to move directly to its shelter.
+/// \param[in] positions The position of each robot.
+/// \param[in] maps The cost maps for each robot.
+/// \return The largest cost map value for where a robot is located.
+int
+maxFutureCost (const std::vector<Position>& positions, const std::vector<CostMap>& maps) {
+  int largest = 0;
+  for (size_t index = 0; index < positions.size (); ++index) {
+    const Position& pos = positions.at (index);
+    largest = std::max (largest, maps.at (index).at (pos.row).at (pos.col));
+  }
+  return largest;
+}
+
+/// \brief Finds the length of the shortest broadcast message for a region.
+/// \param[in] subRegions All the part of this region.
+/// \return The length of the shortest message.
+long long
+aStarMultipleRobotRegion (const std::vector<Region>& subRegions) {
+  using Positions = std::vector<Position>;
+  Positions starts;
+  Positions shelters;
+  std::vector<CostMap> estimatedFutureCosts;
+  for (const Region& sub : subRegions) {
+    Position start = INVALID_POS;
+    Position shelter = INVALID_POS;
+    for (int rowIndex = 1; rowIndex < (int)sub.size (); ++rowIndex) {
+      for (int colIndex = 1; colIndex < (int)sub.front ().size (); ++colIndex) {
+        if (sub.at (rowIndex).at (colIndex) == TILE_ROBOT) {
+          assert (start == INVALID_POS);
+          start = {rowIndex, colIndex};
+        }
+        if (sub.at (rowIndex).at (colIndex) == TILE_SHELTER) {
+          assert (shelter == INVALID_POS);
+          shelter = {rowIndex, colIndex};
+        }
+      }
+    }
+    starts.push_back (start);
+    shelters.push_back (shelter);
+    estimatedFutureCosts.push_back (buildCostMapForSingleRobotRegion (sub));
+  }
+
+  struct SearchNode {
+    long long totalEstimatedCost;
+    long long costSoFar;
+    long long estimatedFutureCost;
+    Positions state;
+    auto operator<=> (const SearchNode&) const = default;
+  };
+  std::priority_queue<SearchNode, std::vector<SearchNode>, std::greater<>> frontier;
+  frontier.push ({maxFutureCost (starts, estimatedFutureCosts), 0, maxFutureCost (starts, estimatedFutureCosts), starts});
+  std::map<Positions, Positions> previousPositions;
+  std::map<Positions, long long> costs;
+  previousPositions[starts] = starts;
+  costs[starts] = 0;
+  while (!frontier.empty ()) {
+    SearchNode currents = frontier.top ();
+    frontier.pop ();
+    if (currents.state == shelters) {
+      return currents.costSoFar;
+    }
+    if (currents.costSoFar > costs.at (currents.state)) { continue; }
+    for (Direction direction : DIRECTIONS) {
+      Positions nexts = {};
+      for (size_t regionIndex = 0; regionIndex < subRegions.size (); ++regionIndex) {
+        Position next = {currents.state[regionIndex].row + direction.rowOffset, currents.state[regionIndex].col + direction.colOffset};
+        if (subRegions.at (regionIndex).at (next.row).at (next.col) == TILE_CRYSTAL) {
+          // Stays still.
+          nexts.push_back (currents.state[regionIndex]);
+        }
+        else {
+          // Moves
+          nexts.push_back (next);
+        }
+      }
+      long long newCost = currents.costSoFar + 1;
+      auto it = costs.find (nexts);
+      if (it == costs.end () || newCost < it->second) {
+        costs[nexts] = newCost;
+        int mfc = maxFutureCost (nexts, estimatedFutureCosts);
+        frontier.push ({newCost + mfc, newCost, mfc, nexts});
+      }
+    }
+  }
+  assert (false && "Could not find a solution");
+}
+
 
 long long
 part1 (const std::vector<SubRegion>& subRegions) {
@@ -232,12 +372,27 @@ part1 (const std::vector<SubRegion>& subRegions) {
   return product;
 }
 
+long long
+part2 (const std::vector<SubRegion>& subRegions) {
+  long long total = 1;
+  std::vector<std::vector<Region>> rejoinedRegions;
+  for (const SubRegion& sub : subRegions) {
+    if ((int)rejoinedRegions.size () == sub.originalRegionIndex) { rejoinedRegions.push_back ({}); }
+    rejoinedRegions[sub.originalRegionIndex].push_back (sub.tiles);
+  }
+  for (const std::vector<Region>& group : rejoinedRegions) {
+    total *= aStarMultipleRobotRegion(group);
+  }
+  return total;
+}
+
 int
 main (int argc, char* argv[])
 {
   Problem prob = getInput ();
   std::vector<SubRegion> subRegions = splitRegions(prob);
   std::cout << part1 (subRegions) << "\n";
+  std::cout << part2 (subRegions) << "\n";
   return EXIT_SUCCESS;
 }
 
